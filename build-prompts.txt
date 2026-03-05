@@ -1,0 +1,968 @@
+# IIRP — Phase 1 Prompts: Incident Lifecycle Service
+
+> **How to use this file:**
+> Each prompt is self-contained and meant to be pasted into a fresh Claude Code / Codex session.
+> Always attach `tech-stack.md`, `design-notes.md`, and `requirements.md` as context files before running any prompt.
+> Do not move to the next prompt until the current one's **Exit Criteria** are fully met.
+> Never ask the AI to "build the whole service" — each prompt targets one layer. That's the point.
+
+---
+
+## PROMPT 1 — Project Skeleton & Maven Multi-Module Setup
+
+```
+You are a senior Java engineer initialising a Maven multi-module project for IIRP.
+Refer to tech-stack.md and design-notes.md as the authoritative source for all decisions.
+Do not deviate from the structures defined there.
+
+Task: Create the complete Maven multi-module project skeleton for the IIRP mono-repo.
+
+Produce the following files with full, working content — no placeholders:
+
+1. Root `pom.xml`:
+   - groupId: com.iirp, artifactId: iirp-parent, version: 1.0.0-SNAPSHOT, packaging: pom
+   - Parent: spring-boot-starter-parent 3.3.4
+   - All <modules> declared as listed in tech-stack.md
+   - <properties>: all version pins from tech-stack.md "Dependency Versions" section
+   - <dependencyManagement>: import Spring Cloud BOM (2023.0.3), Testcontainers BOM (1.20.1), AWS SDK BOM (2.26.0)
+   - <build><pluginManagement>: configure maven-surefire-plugin for JUnit 5, maven-checkstyle-plugin
+     pointing to config/checkstyle/checkstyle.xml, spring-boot-maven-plugin (skip repackage on shared modules),
+     spotbugs-maven-plugin with config/spotbugs/exclude.xml
+
+2. `shared/shared-domain-events/pom.xml`:
+   - Parent: iirp-parent. No spring-boot-maven-plugin (it's a library, not a runnable jar).
+   - Dependencies: avro 1.11.3, lombok (optional)
+
+3. `shared/shared-test-fixtures/pom.xml`:
+   - Parent: iirp-parent. scope: test utility library.
+   - Dependencies: testcontainers (kafka, postgresql, junit-jupiter), spring-kafka-test, assertj-core, mockito-core
+   - Depends on shared-domain-events
+
+4. `services/incident-lifecycle/pom.xml`:
+   - Parent: iirp-parent.
+   - Dependencies: spring-boot-starter-web, spring-boot-starter-data-jdbc, spring-boot-starter-security,
+     spring-boot-starter-actuator, spring-kafka, micrometer-registry-prometheus,
+     micrometer-tracing-bridge-brave, resilience4j-spring-boot3, flyway-core, postgresql driver,
+     logstash-logback-encoder, shared-domain-events (compile), shared-test-fixtures (test),
+     spring-boot-starter-test, archunit-junit5
+   - spring-boot-maven-plugin: enabled (this is a runnable service)
+
+5. `config/checkstyle/checkstyle.xml`:
+   - Google Java Style configuration. Max line length 120. Suppress for generated Avro classes.
+
+6. `.editorconfig` (root):
+   - indent_style = space, indent_size = 4, end_of_line = lf, charset = utf-8, trim_trailing_whitespace = true
+
+7. `services/incident-lifecycle/src/main/resources/application.yml`:
+   - Spring datasource: placeholder values using ${DB_URL}, ${DB_USERNAME}, ${DB_PASSWORD}
+   - Spring Kafka bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS}
+   - Actuator: expose health, prometheus, info endpoints
+   - Logging: structured JSON via logstash-logback-encoder (reference logback-spring.xml)
+   - Resilience4j: default circuit breaker config as per design-notes.md
+   - Virtual threads: spring.threads.virtual.enabled=true
+
+8. `services/incident-lifecycle/src/main/resources/logback-spring.xml`:
+   - Appender: ConsoleAppender with LogstashEncoder for non-local profiles
+   - Local profile: human-readable pattern appender
+   - MDC fields included: traceId, spanId, incidentId, serviceVersion, environment
+
+9. `services/incident-lifecycle/src/main/resources/db/migration/V1__create_incident_events.sql`
+   and `V2__create_outbox.sql`:
+   - Exact SQL from design-notes.md "Database Schemas" section — copy precisely, no changes.
+
+Do not create any Java source files yet. Skeleton and config only.
+Do not use Spring Initializr output — write the POMs from scratch following the structure above.
+
+After generating, verify:
+- `mvn clean install -pl shared/shared-domain-events` would succeed (no compilation errors in POM)
+- `mvn clean install -pl services/incident-lifecycle --also-make` would resolve all declared dependencies
+```
+
+**Exit Criteria:**
+- All POM files valid XML, no duplicate dependency declarations
+- Flyway SQL matches design-notes.md schemas exactly
+- `mvn validate` passes on root POM (run this to confirm)
+
+---
+
+## PROMPT 2 — Domain Model: Value Objects & Domain Events
+
+```
+You are a senior Java engineer building the domain layer of the Incident Lifecycle Service.
+
+Constraints — non-negotiable, enforced by ArchUnit in a later step:
+- Zero Spring annotations in any class under the `domain` package
+- Zero JPA/Hibernate annotations
+- Zero Kafka imports
+- All value objects are immutable. Use Java records where the type has no behaviour beyond accessors.
+  Use a class when the type needs validation logic in the constructor or has domain methods.
+- No null returns. Use Optional<T> or throw a typed DomainException.
+- All names must come from the Ubiquitous Language table in design-notes.md — no synonyms.
+
+Produce the following files under `services/incident-lifecycle/src/main/java/com/iirp/incidentlifecycle/domain/`:
+
+**model/IncidentId.java**
+- record wrapping UUID
+- static factory: `IncidentId generate()` using UUID.randomUUID()
+- static factory: `IncidentId of(UUID value)` — validates non-null
+- static factory: `IncidentId of(String value)` — parses UUID string, throws InvalidIncidentIdException on malformed
+
+**model/Severity.java**
+- enum: P1, P2, P3, P4
+- `boolean isCritical()` — true only for P1
+- `Duration expectedResolutionTime()` — P1: 30min, P2: 2h, P3: 8h, P4: 48h
+- `boolean isHigherThan(Severity other)` — P1 is highest
+
+**model/IncidentStatus.java**
+- enum: OPEN, TRIAGING, MITIGATING, RESOLVED, POSTMORTEM
+- `boolean canTransitionTo(IncidentStatus next)` — encodes the valid FSM transitions:
+  OPEN→TRIAGING, TRIAGING→MITIGATING, MITIGATING→RESOLVED, RESOLVED→POSTMORTEM
+  No backwards transitions. No skipping.
+
+**model/ServiceName.java**
+- record wrapping String
+- Constructor validates: non-null, non-blank, matches pattern `[a-z][a-z0-9-]{1,63}`
+- throws InvalidServiceNameException on violation
+
+**model/BlastRadius.java**
+- record: `Set<ServiceName> affectedServices`, `int estimatedUserImpactPercent`
+- validates: affectedServices non-null and non-empty, estimatedUserImpactPercent in [0,100]
+- `boolean isCritical()` — true if estimatedUserImpactPercent >= 50 or affectedServices.size() >= 3
+
+**model/AlertId.java**
+- record wrapping UUID. Same factory pattern as IncidentId.
+
+**model/ActorId.java**
+- record wrapping String (can be a user email or "SYSTEM" or "AI_TRIAGE")
+- static constant: `ActorId SYSTEM = ActorId.of("SYSTEM")`
+- static constant: `ActorId AI_TRIAGE = ActorId.of("AI_TRIAGE")`
+
+**model/RunbookCitation.java**
+- record: `UUID chunkId`, `String sourceUrl`, `String relevantExcerpt`, `double relevanceScore`
+- validates: relevanceScore in [0.0, 1.0]
+
+**model/TriageReport.java**
+- record: `Severity assessedSeverity`, `BlastRadius blastRadius`, `String rootCauseHypothesis`,
+  `double confidence`, `List<String> recommendedActions`, `List<RunbookCitation> citations`,
+  `List<String> warningFlags`, `String generatedByModel`, `boolean cacheHit`
+- validates: confidence in [0.0, 1.0], recommendedActions non-empty (min 1)
+- `boolean isClean()` — returns true if warningFlags is empty
+- `boolean hasLowConfidence()` — true if confidence < 0.5
+
+**model/SafetyLevel.java**
+- enum: SAFE, RISKY, DESTRUCTIVE
+- `boolean requiresApproval()` — true for RISKY and DESTRUCTIVE
+- `boolean requiresDualApproval()` — true for DESTRUCTIVE only
+
+**model/RemediationAction.java**
+- record: `String actionType`, `Map<String, String> parameters`, `SafetyLevel safetyLevel`
+- validates: actionType non-blank
+
+**model/RemediationPlanId.java** — same pattern as IncidentId (UUID wrapper)
+
+**model/RemediationPlan.java**
+- record: `RemediationPlanId id`, `List<RemediationAction> actions`,
+  `SafetyLevel requiredApprovalLevel`, `ActorId proposedBy`, `Optional<ActorId> firstApprover`,
+  `Optional<ActorId> secondApprover`
+- `boolean isFullyApproved()`:
+  - SAFE: always true
+  - RISKY: true if firstApprover is present
+  - DESTRUCTIVE: true if both approvers present AND firstApprover != secondApprover
+- `RemediationPlan withFirstApproval(ActorId approver)` — returns new record with firstApprover set
+- `RemediationPlan withSecondApproval(ActorId approver)` — validates approver != firstApprover,
+  throws DuplicateApproverException otherwise
+
+**Domain exceptions** (all in `domain/exception/`, all extend DomainException):
+- DomainException (base, unchecked — extends RuntimeException)
+- InvalidStatusTransitionException(IncidentStatus from, IncidentStatus to)
+- IncidentAlreadyResolvedException(IncidentId id)
+- RemediationPlanNotFoundException(RemediationPlanId id)
+- InvalidIncidentIdException(String raw)
+- InvalidServiceNameException(String raw)
+- DuplicateApproverException(RemediationPlanId planId)
+
+All domain events (in `domain/model/event/`, implement `IncidentEvent extends DomainEvent`):
+DomainEvent base: `Instant occurredAt` (set in constructor, not settable externally)
+IncidentEvent adds: `IncidentId incidentId`
+
+Create these event records:
+- IncidentOpened: incidentId, Severity severity, List<AlertId> correlatedAlertIds, Set<ServiceName> affectedServices
+- AlertCorrelated: incidentId, AlertId alertId, String source
+- TriageStarted: incidentId
+- TriageCompleted: incidentId, TriageReport triageReport
+- RemediationProposed: incidentId, RemediationPlan plan, ActorId proposedBy
+- RemediationApproved: incidentId, RemediationPlanId planId, ActorId approvedBy
+- RemediationExecuted: incidentId, RemediationPlanId planId, String result
+- RemediationRolledBack: incidentId, RemediationPlanId planId, String reason
+- IncidentResolved: incidentId, ActorId resolvedBy, long durationMinutes
+- PostmortemDrafted: incidentId, UUID draftId
+
+Do not create the Incident aggregate class yet. That is the next prompt.
+Do not add any tests yet.
+```
+
+**Exit Criteria:**
+- `mvn compile -pl services/incident-lifecycle` passes with zero errors
+- No import from `org.springframework`, `jakarta.persistence`, or `org.apache.kafka` anywhere in `domain/`
+- All records validate their inputs in compact constructors
+
+---
+
+## PROMPT 3 — Domain Model: Incident Aggregate
+
+```
+You are a senior Java engineer. The value objects and domain events from the previous step are complete.
+Now build the Incident aggregate root. This is the most important class in the system.
+
+Constraints:
+- Zero framework dependencies. This class must compile and be fully testable with plain Java and JUnit only.
+- All state changes go through domain methods that raise domain events — never set fields directly from outside.
+- The aggregate maintains a private List<IncidentEvent> uncommittedEvents. Events are added via a private
+  applyAndRecord(IncidentEvent) method that: (1) calls apply(event) to mutate state, and (2) adds to uncommittedEvents.
+- The reconstitute() factory uses a separate apply(event) path that does NOT add to uncommittedEvents.
+- Never expose uncommittedEvents mutably. Provide List<IncidentEvent> getUncommittedEvents() returning an
+  unmodifiable view, and void markEventsAsCommitted() that clears the list.
+
+Produce `services/incident-lifecycle/src/main/java/com/iirp/incidentlifecycle/domain/model/Incident.java`:
+
+**Fields (all private):**
+  IncidentId id, IncidentStatus status, Severity severity,
+  List<AlertId> correlatedAlerts, BlastRadius blastRadius,
+  TriageReport triageReport (nullable — use null internally, never expose as null),
+  List<RemediationPlan> plans, Instant openedAt, Instant resolvedAt (nullable),
+  List<IncidentEvent> uncommittedEvents
+
+**Static factory:**
+```
+public static Incident open(IncidentId id, List<AlertId> alerts, Severity severity, Set<ServiceName> affectedServices)
+```
+  - Validates: id not null, alerts not null and not empty, severity not null, affectedServices not null and not empty
+  - Throws IllegalArgumentException (not a domain exception — this is a programming error if violated) on null args
+  - Creates BlastRadius from affectedServices with estimatedUserImpactPercent derived from severity
+    (P1=100, P2=75, P3=30, P4=10)
+  - Raises IncidentOpened event
+
+**State transition methods:**
+```
+public void startTriage()
+```
+  - Validates current status is OPEN via IncidentStatus.canTransitionTo(TRIAGING)
+  - Throws InvalidStatusTransitionException on violation
+  - Raises TriageStarted event
+
+```
+public void completeTriage(TriageReport report)
+```
+  - Requires status == TRIAGING
+  - report must not be null
+  - Raises TriageCompleted event
+
+```
+public void proposeRemediation(RemediationPlan plan)
+```
+  - Requires status == MITIGATING
+  - Raises RemediationProposed event
+
+```
+public void approveRemediation(RemediationPlanId planId, ActorId approver)
+```
+  - Finds plan in plans list by planId — throws RemediationPlanNotFoundException if not found
+  - Delegates to plan.withFirstApproval(approver) or plan.withSecondApproval(approver) based on current approval state
+  - Updates the plan in the list (replace with new immutable record)
+  - Raises RemediationApproved event
+
+```
+public void recordRemediationResult(RemediationPlanId planId, String result, boolean rolledBack)
+```
+  - Finds plan — throws RemediationPlanNotFoundException if not found
+  - Raises RemediationExecuted or RemediationRolledBack based on rolledBack flag
+
+```
+public void resolve(ActorId resolvedBy)
+```
+  - Requires status == MITIGATING
+  - Throws InvalidStatusTransitionException otherwise
+  - Sets resolvedAt = Instant.now()
+  - Computes durationMinutes from openedAt to resolvedAt
+  - Raises IncidentResolved event
+
+```
+public void draftPostmortem(UUID draftId)
+```
+  - Requires status == RESOLVED
+  - Raises PostmortemDrafted event
+
+**Getters:**
+  - getTriageReport() returns Optional<TriageReport> — never returns null
+  - getResolvedAt() returns Optional<Instant>
+  - All other fields: standard getters, no setters
+
+**Reconstitution:**
+```
+public static Incident reconstitute(List<IncidentEvent> events)
+```
+  - Validates events not null and not empty
+  - First event MUST be IncidentOpened — throw IllegalStateException otherwise
+  - Applies all events in order via private apply(IncidentEvent) without recording them
+  - Returns fully reconstructed Incident with empty uncommittedEvents
+
+**Private apply(IncidentEvent event) method:**
+  - Pattern match (instanceof + switch) on each event type
+  - Updates the relevant fields
+  - IncidentOpened: sets id, status=OPEN, severity, correlatedAlerts, blastRadius, openedAt
+  - TriageStarted: sets status=TRIAGING
+  - TriageCompleted: sets status=MITIGATING, triageReport
+  - RemediationProposed: adds plan to plans list
+  - RemediationApproved: replaces plan in plans list
+  - RemediationExecuted / RemediationRolledBack: no additional state change (status stays MITIGATING — engineer resolves)
+  - IncidentResolved: sets status=RESOLVED, resolvedAt
+  - PostmortemDrafted: sets status=POSTMORTEM
+
+Do not write tests in this file. Tests are the next prompt.
+```
+
+**Exit Criteria:**
+- `mvn compile -pl services/incident-lifecycle` still zero errors
+- reconstitute() and open() are the only public construction paths — no public constructor
+- getTriageReport() and getResolvedAt() return Optional, never null
+
+---
+
+## PROMPT 4 — Domain Unit Tests
+
+```
+You are a senior Java engineer writing exhaustive unit tests for the Incident aggregate.
+These tests use plain JUnit 5 + AssertJ + Mockito only. Zero Spring context. Zero Testcontainers.
+Tests must be fast: the entire test class should run in under 2 seconds.
+
+Produce `services/incident-lifecycle/src/test/java/com/iirp/incidentlifecycle/domain/model/IncidentTest.java`
+
+Test coverage required — write one @Test method per scenario, named descriptively:
+
+**open() factory:**
+- openIncident_givenValidArgs_raisesIncidentOpenedEvent
+- openIncident_givenValidArgs_setsStatusToOpen
+- openIncident_givenValidArgs_setsCorrectBlastRadius
+- openIncident_givenNullAlerts_throwsIllegalArgumentException
+- openIncident_givenEmptyAlerts_throwsIllegalArgumentException
+- openIncident_givenNullSeverity_throwsIllegalArgumentException
+
+**startTriage():**
+- startTriage_whenStatusIsOpen_raisesTriageStartedEvent
+- startTriage_whenStatusIsOpen_setsStatusToTriaging
+- startTriage_whenStatusIsNotOpen_throwsInvalidStatusTransitionException
+- startTriage_whenAlreadyTriaging_throwsInvalidStatusTransitionException
+
+**completeTriage():**
+- completeTriage_whenTriaging_raisesTriageCompletedEvent
+- completeTriage_whenTriaging_setsTriageReportOnAggregate
+- completeTriage_whenStatusIsOpen_throwsInvalidStatusTransitionException
+- completeTriage_withNullReport_throwsIllegalArgumentException
+- completeTriage_setsStatusToMitigating
+
+**approveRemediation():**
+- approveRemediation_riskyPlan_withOneApprover_raisesRemediationApprovedEvent
+- approveRemediation_destructivePlan_withSameApproverTwice_throwsDuplicateApproverException
+- approveRemediation_destructivePlan_withTwoDifferentApprovers_isFullyApproved
+- approveRemediation_withUnknownPlanId_throwsRemediationPlanNotFoundException
+
+**resolve():**
+- resolve_whenMitigating_raisesIncidentResolvedEvent
+- resolve_whenMitigating_setsStatusToResolved
+- resolve_whenMitigating_computesCorrectDurationMinutes
+- resolve_whenOpen_throwsInvalidStatusTransitionException
+- resolve_whenResolved_throwsInvalidStatusTransitionException
+
+**reconstitute():**
+- reconstitute_fromTenEvents_producesCorrectFinalState
+- reconstitute_fromOpenedEvent_onlyProducesEmptyUncommittedEvents
+- reconstitute_firstEventNotIncidentOpened_throwsIllegalStateException
+- reconstitute_fromEmptyList_throwsIllegalStateException
+- reconstitute_thenCallStartTriage_raisesExactlyOneNewEvent
+
+**Uncommitted events management:**
+- afterOpen_uncommittedEventsContainsExactlyIncidentOpened
+- afterMarkEventsAsCommitted_uncommittedEventsIsEmpty
+- getUncommittedEvents_returnsUnmodifiableView (assert UnsupportedOperationException on add())
+
+Use a @BeforeEach helper method `buildOpenIncident()` that creates a minimal valid Incident
+using a fixed IncidentId, two AlertIds, Severity.P2, and one ServiceName.
+Build test data inline — no test data builders yet (those come in shared-test-fixtures later).
+
+Use AssertJ assertThat() for all assertions. Never use JUnit 4 style.
+Use assertThatThrownBy(() -> ...).isInstanceOf(...) for exception assertions.
+```
+
+**Exit Criteria:**
+- `mvn test -pl services/incident-lifecycle -Dtest=IncidentTest` — all tests green
+- Zero tests use any Spring or Testcontainers class
+- Every test has exactly one logical assertion (multiple assertThat on the same subject is fine — asserting two different subjects in one test is not)
+
+---
+
+## PROMPT 5 — Port Interfaces (Inbound & Outbound)
+
+```
+You are a senior Java engineer defining the port interfaces for the Incident Lifecycle Service.
+Ports are pure Java interfaces. No annotations. No framework types in method signatures.
+Do not use Spring's @Component, Page, Pageable, or any other framework type here.
+
+Produce the following files:
+
+--- INBOUND PORTS (use case interfaces) ---
+Path: `domain/port/inbound/`
+
+**OpenIncidentUseCase.java**
+```
+public interface OpenIncidentUseCase {
+    IncidentId openIncident(OpenIncidentCommand command);
+}
+```
+
+**CorrelateAlertUseCase.java**
+```
+public interface CorrelateAlertUseCase {
+    void correlateAlert(CorrelateAlertCommand command);
+}
+```
+
+**StartTriageUseCase.java**
+```
+public interface StartTriageUseCase {
+    void startTriage(IncidentId incidentId);
+}
+```
+
+**CompleteTriageUseCase.java**
+```
+public interface CompleteTriageUseCase {
+    void completeTriage(CompleteTriageCommand command);
+}
+```
+
+**ApproveRemediationUseCase.java**
+```
+public interface ApproveRemediationUseCase {
+    void approveRemediation(ApproveRemediationCommand command);
+}
+```
+
+**ResolveIncidentUseCase.java**
+```
+public interface ResolveIncidentUseCase {
+    void resolveIncident(ResolveIncidentCommand command);
+}
+```
+
+**GetIncidentQuery.java**
+```
+public interface GetIncidentQuery {
+    IncidentView findById(IncidentId id);         // throws IncidentNotFoundException if not found
+    List<IncidentView> findByStatus(IncidentStatus status);
+}
+```
+
+--- COMMAND OBJECTS ---
+Path: `application/command/`
+(Commands are application layer objects — they carry raw input before domain validation)
+
+**OpenIncidentCommand.java** — record: `List<UUID> alertIds`, `String severity`, `Set<String> affectedServiceNames`
+**CorrelateAlertCommand.java** — record: `UUID incidentId`, `UUID alertId`, `String source`
+**CompleteTriageCommand.java** — record: `UUID incidentId`, `TriageReport triageReport`
+**ApproveRemediationCommand.java** — record: `UUID incidentId`, `UUID planId`, `String approverId`
+**ResolveIncidentCommand.java** — record: `UUID incidentId`, `String resolvedBy`
+
+--- QUERY VIEW ---
+Path: `application/query/`
+
+**IncidentView.java** — record used as a read model (no domain types exposed to callers):
+  `UUID id`, `String status`, `String severity`, `List<UUID> correlatedAlertIds`,
+  `Set<String> affectedServices`, `boolean hasTriageReport`, `double triageConfidence`,
+  `List<String> warningFlags`, `Instant openedAt`, `Optional<Instant> resolvedAt`
+
+--- OUTBOUND PORTS ---
+Path: `domain/port/outbound/`
+
+**IncidentEventStore.java**
+```
+public interface IncidentEventStore {
+    void save(Incident incident);                         // persists uncommitted events, then marks them committed
+    Incident load(IncidentId id);                         // loads all events, reconstitutes — throws IncidentNotFoundException if none found
+    boolean exists(IncidentId id);
+}
+```
+
+**IncidentEventPublisher.java**
+```
+public interface IncidentEventPublisher {
+    void publish(List<IncidentEvent> events);             // publishes to Kafka via outbox
+}
+```
+
+**AlertDeduplicationStore.java**
+```
+public interface AlertDeduplicationStore {
+    boolean isDuplicate(AlertId alertId);                 // check if seen within dedup window
+    void markSeen(AlertId alertId);                       // record as seen
+}
+```
+
+All interfaces only use types from the `domain` package or Java standard library.
+No Spring types. No JDBC types. No Kafka types.
+```
+
+**Exit Criteria:**
+- `mvn compile -pl services/incident-lifecycle` — zero errors
+- No framework imports in any file under `domain/port/`
+- All command records use only primitive types or java.util types — no domain value objects (those are mapped inside the use case)
+
+---
+
+## PROMPT 6 — Use Case Implementations
+
+```
+You are a senior Java engineer implementing the use case layer of the Incident Lifecycle Service.
+Use cases live in `application/usecase/`. They depend on domain ports only — not on adapters.
+Use constructor injection. No Spring annotations on the class or its fields — Spring wires these via
+@Configuration classes in the `config/` package (we write those later). No @Autowired here.
+
+Each use case class implements its corresponding inbound port interface.
+
+Produce the following files:
+
+**OpenIncidentUseCaseImpl.java** (implements OpenIncidentUseCase):
+- Takes IncidentEventStore and IncidentEventPublisher in constructor
+- Maps OpenIncidentCommand fields to domain types (IncidentId.generate(), Severity.valueOf(), ServiceName.of())
+- Calls Incident.open(...), then eventStore.save(incident), then publisher.publish(incident.getUncommittedEvents())
+- Note: save() marks events as committed — do not publish before save
+
+**CorrelateAlertUseCaseImpl.java** (implements CorrelateAlertUseCase):
+- Takes IncidentEventStore, IncidentEventPublisher, AlertDeduplicationStore in constructor
+- Checks AlertDeduplicationStore.isDuplicate() — if duplicate, log WARN and return (idempotent)
+- Loads incident, calls incident.correlateAlert(alertId, source) — wait, AlertCorrelated is raised by the
+  aggregate when it is opened with the initial alerts. For additional correlation, add a public method
+  `addCorrelatedAlert(AlertId alertId, String source)` to the Incident aggregate that:
+  - Validates status is OPEN or TRIAGING (alert can be correlated while triaging)
+  - Raises AlertCorrelated event
+  Go back and add that method to the Incident aggregate now before proceeding.
+- Saves and publishes
+- Marks alertId as seen in AlertDeduplicationStore
+
+**StartTriageUseCaseImpl.java** (implements StartTriageUseCase):
+- Load incident, call startTriage(), save, publish
+
+**CompleteTriageUseCaseImpl.java** (implements CompleteTriageUseCase):
+- Load incident, call completeTriage(triageReport), save, publish
+
+**ApproveRemediationUseCaseImpl.java** (implements ApproveRemediationUseCase):
+- Load incident, call approveRemediation(planId, actorId), save, publish
+
+**ResolveIncidentUseCaseImpl.java** (implements ResolveIncidentUseCase):
+- Load incident, call resolve(actorId), save, publish
+
+**GetIncidentQueryImpl.java** (implements GetIncidentQuery):
+- Takes IncidentEventStore in constructor
+- findById: load incident, map to IncidentView
+- findByStatus: this requires a query-side optimisation — the event store alone is expensive for listing.
+  For v1, add a second outbound port:
+
+  Create `domain/port/outbound/IncidentSummaryRepository.java`:
+  ```
+  public interface IncidentSummaryRepository {
+      List<IncidentSummary> findByStatus(IncidentStatus status);
+  }
+  ```
+  And `application/query/IncidentSummary.java` record:
+    `UUID id`, `IncidentStatus status`, `Severity severity`, `Instant openedAt`
+  
+  GetIncidentQueryImpl takes both IncidentEventStore and IncidentSummaryRepository.
+  findByStatus uses IncidentSummaryRepository (backed by a denormalised incidents table — we add that migration later).
+  findById loads the full event stream for detail view.
+
+Add a private IncidentView toView(Incident incident) mapper method in GetIncidentQueryImpl.
+
+Do NOT add Micrometer metrics instrumentation yet — that is a later hardening step.
+Do NOT add logging yet — that is also a later step.
+Write clean, readable business logic first.
+```
+
+**Exit Criteria:**
+- `mvn compile -pl services/incident-lifecycle` — zero errors
+- No adapter-layer or framework imports anywhere in `application/`
+- CorrelateAlertUseCaseImpl correctly checks deduplication before loading the aggregate
+
+---
+
+## PROMPT 7 — Use Case Tests (Mocked Ports)
+
+```
+You are a senior Java engineer writing unit tests for all use case implementations.
+Use JUnit 5 + AssertJ + Mockito only. Zero Spring context. Zero database. Zero Kafka.
+All ports are mocked with Mockito.mock().
+
+Produce one test class per use case:
+
+**OpenIncidentUseCaseImplTest.java**
+- openIncident_withValidCommand_savesIncidentToEventStore
+- openIncident_withValidCommand_publishesIncidentOpenedEvent
+- openIncident_withValidCommand_returnsGeneratedIncidentId
+- openIncident_withInvalidSeverityString_throwsIllegalArgumentException
+  (verify eventStore.save() is never called)
+
+**CorrelateAlertUseCaseImplTest.java**
+- correlateAlert_withNewAlert_savesAndPublishesAlertCorrelatedEvent
+- correlateAlert_withDuplicateAlert_doesNotCallEventStore
+- correlateAlert_withDuplicateAlert_doesNotPublishAnyEvents
+- correlateAlert_withNewAlert_marksAlertAsSeenInDeduplicationStore
+- correlateAlert_withNewAlert_marksAlertSeenAfterSuccessfulSave (ordering test:
+  use InOrder to verify: eventStore.load → eventStore.save → deduplicationStore.markSeen)
+
+**StartTriageUseCaseImplTest.java**
+- startTriage_whenIncidentIsOpen_savesAndPublishes
+- startTriage_whenIncidentNotFound_propagatesIncidentNotFoundException
+  (mock eventStore.load to throw IncidentNotFoundException — verify publisher is never called)
+
+**CompleteTriageUseCaseImplTest.java**
+- completeTriage_savesIncidentWithTriageReport
+- completeTriage_publishesTriageCompletedEvent
+- completeTriage_whenIncidentNotInTriagingStatus_throwsInvalidStatusTransitionException
+
+**ApproveRemediationUseCaseImplTest.java**
+- approveRemediation_riskyPlan_firstApprover_approvesSuccessfully
+- approveRemediation_destructivePlan_sameApproverTwice_throwsDuplicateApproverException
+- approveRemediation_unknownPlanId_throwsRemediationPlanNotFoundException
+
+**ResolveIncidentUseCaseImplTest.java**
+- resolveIncident_whenMitigating_savesAndPublishesResolvedEvent
+- resolveIncident_whenNotMitigating_throwsInvalidStatusTransitionException
+- resolveIncident_eventStore_saveCalledBeforePublish
+  (use InOrder mock verification to assert ordering)
+
+For each test that verifies events are published: use ArgumentCaptor<List<IncidentEvent>> to
+capture what was passed to publisher.publish(), then assert the specific event type is present
+using assertThat(capturedEvents).hasExactlyOneEventOfType(IncidentOpened.class) — write a
+custom AssertJ assertion for this or use a simple filter+count pattern.
+
+Helper: create a private Incident buildReconstitutedIncident(IncidentStatus targetStatus) method
+in each test class that builds an incident in the desired state by calling the real aggregate methods
+(not mocking the aggregate — the aggregate is a domain object, not a dependency).
+```
+
+**Exit Criteria:**
+- `mvn test -pl services/incident-lifecycle` — all use case tests green
+- Zero Mockito.any() calls where specific argument matchers could be used (be precise)
+- Every test that verifies publisher.publish() was NOT called uses verify(publisher, never()).publish(any())
+
+---
+
+## PROMPT 8 — Persistence Adapter (PostgreSQL via Spring Data JDBC)
+
+```
+You are a senior Java engineer implementing the persistence adapter for the Incident Lifecycle Service.
+This adapter lives in `adapter/outbound/persistence/`. It implements the outbound ports from the domain.
+
+Flyway migrations V1 and V2 already exist (incident_events and outbox tables).
+Add V3 for the denormalised incidents summary table now:
+
+**V3__create_incidents_summary.sql:**
+```sql
+CREATE TABLE incidents (
+    id              UUID        PRIMARY KEY,
+    status          TEXT        NOT NULL,
+    severity        TEXT        NOT NULL,
+    opened_at       TIMESTAMPTZ NOT NULL,
+    resolved_at     TIMESTAMPTZ,
+    blast_radius    JSONB,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_incidents_status ON incidents(status);
+```
+
+Produce the following:
+
+**PostgreSQLIncidentEventStore.java** (implements IncidentEventStore):
+- Spring @Repository. Constructor injection of JdbcClient (Spring 6 fluent JDBC API — not JdbcTemplate).
+- save(Incident incident):
+  1. Get incident.getUncommittedEvents()
+  2. For each event: INSERT into incident_events (incident_id, event_type, payload, sequence_num, occurred_at, caused_by)
+     - payload: serialize event to JSON using Jackson ObjectMapper (inject via constructor)
+     - sequence_num: SELECT COALESCE(MAX(sequence_num), 0) + 1 ... (or use the list index + current max)
+     - caused_by: derived from event — TriageCompleted="AI_TRIAGE", RemediationApproved="USER:{actorId}", else "SYSTEM"
+  3. INSERT into outbox (aggregate_type='Incident', aggregate_id, event_type, payload, topic)
+     - topic derived from event type (use a private topicFor(IncidentEvent) switch method)
+     - All in the same JDBC transaction (use @Transactional on save())
+  4. Upsert incidents summary table (for query side)
+  5. Call incident.markEventsAsCommitted()
+
+- load(IncidentId id):
+  1. SELECT all from incident_events WHERE incident_id = ? ORDER BY sequence_num ASC
+  2. If empty: throw IncidentNotFoundException(id)
+  3. Deserialize each row's payload JSON to the correct IncidentEvent subtype using event_type discriminator
+  4. Call Incident.reconstitute(events) and return
+
+- exists(IncidentId id): SELECT COUNT(*) > 0
+
+**IncidentEventRowMapper.java** — maps a ResultSet row to the correct IncidentEvent subtype:
+- Switch on event_type string column
+- Use ObjectMapper to deserialize payload JSONB column to the correct record type
+- Register ObjectMapper with JavaTimeModule for Instant serialization
+
+**PostgreSQLIncidentSummaryRepository.java** (implements IncidentSummaryRepository):
+- SELECT id, status, severity, opened_at FROM incidents WHERE status = ?
+- Map rows to IncidentSummary records
+
+**Jackson config** in `config/JacksonConfig.java`:
+- @Bean ObjectMapper with: JavaTimeModule, WRITE_DATES_AS_TIMESTAMPS=false, FAIL_ON_UNKNOWN_PROPERTIES=false
+
+**Persistence adapter test** — `PostgreSQLIncidentEventStoreTest.java`:
+- Annotate with @DataJdbcTest (Spring slice — loads only JDBC infra, not full context)
+- Use @Testcontainers + @Container PostgreSQLContainer from shared-test-fixtures
+- Replace DataSource with the Testcontainers one via @DynamicPropertySource
+- Run Flyway migrations before tests (configure in test application.yml)
+
+Tests:
+- save_thenLoad_roundtripsAllEventTypes (save incident through all states, reconstitute, assert status=POSTMORTEM)
+- save_persistsUncommittedEventsToIncidentEventsTable
+- save_writesToOutboxTable
+- save_marksEventsAsCommitted (assert incident.getUncommittedEvents().isEmpty() after save)
+- load_nonExistentId_throwsIncidentNotFoundException
+- load_reconstitutesCorrectFinalStatus
+- exists_returnsTrueForSavedIncident
+- exists_returnsFalseForUnknownId
+- save_concurrentSave_sequenceNumConstraintViolation (two threads save to same incidentId simultaneously —
+  assert that one gets a DataIntegrityViolationException from the UNIQUE constraint on sequence_num)
+```
+
+**Exit Criteria:**
+- `mvn test -pl services/incident-lifecycle -Dtest=PostgreSQLIncidentEventStoreTest` — all green
+- Outbox table has rows after save() (verify in test via JdbcClient query)
+- Reconstituted incident state is correct after round-trip through all event types
+
+---
+
+## PROMPT 9 — Outbox Relay, Kafka Publisher & Inbound REST Adapter
+
+```
+You are a senior Java engineer wiring up Kafka publishing and REST endpoints.
+
+--- PART A: Outbox Relay ---
+
+**OutboxRelayService.java** in `adapter/outbound/kafka/`:
+- @Component. @Scheduled(fixedDelay = 500) — polls every 500ms.
+- Queries outbox: SELECT * FROM outbox WHERE published = FALSE ORDER BY created_at ASC LIMIT 100
+- For each row: publish to Kafka topic using KafkaTemplate<String, byte[]>
+  - Key: aggregate_id.toString()
+  - Value: row.payload serialized as Avro bytes (for now use JSON bytes — Avro integration comes later)
+  - On successful Kafka send: UPDATE outbox SET published = TRUE, published_at = now() WHERE id = ?
+  - On failure: log ERROR with outboxId and topic. Do not mark as published. Retry on next poll.
+- Wrap in @Transactional(propagation = NOT_SUPPORTED) — the relay does not need a transaction,
+  Kafka send and DB update are independent operations here (at-least-once delivery is acceptable)
+
+**KafkaOutboxPublisher.java** (implements IncidentEventPublisher):
+- This implementation does nothing — it's a no-op. The actual publishing is done by OutboxRelayService.
+- The IncidentEventPublisher port exists so use cases can be tested without Kafka.
+  In the real flow: save() writes to outbox, relay picks it up asynchronously.
+- Keep the no-op implementation. Log DEBUG: "Events persisted to outbox, relay will publish asynchronously"
+
+--- PART B: REST Adapter ---
+
+**IncidentRestController.java** in `adapter/inbound/rest/`:
+- @RestController, @RequestMapping("/api/v1/incidents")
+- Constructor injection of all use case ports
+
+Endpoints:
+- POST /api/v1/incidents → OpenIncidentUseCase.openIncident() → 201 Created + Location header
+- GET  /api/v1/incidents/{id} → GetIncidentQuery.findById() → 200 IncidentResponse
+- GET  /api/v1/incidents?status={status} → GetIncidentQuery.findByStatus() → 200 List<IncidentResponse>
+- POST /api/v1/incidents/{id}/triage/start → StartTriageUseCase → 204 No Content
+- POST /api/v1/incidents/{id}/triage/complete → CompleteTriageUseCase → 204 No Content
+- POST /api/v1/incidents/{id}/remediation/approve → ApproveRemediationUseCase → 204 No Content
+- POST /api/v1/incidents/{id}/resolve → ResolveIncidentUseCase → 204 No Content
+
+**Request/Response DTOs** in `adapter/inbound/rest/dto/`:
+- OpenIncidentRequest: `List<String> alertIds`, `String severity`, `List<String> affectedServices`
+- CompleteTriageRequest: fields matching TriageReport (flat, no domain types)
+- ApproveRemediationRequest: `String planId`, `String approverId`
+- ResolveIncidentRequest: `String resolvedBy`
+- IncidentResponse: mirrors IncidentView fields. Never expose domain types.
+
+**IncidentMapper.java** in `adapter/inbound/rest/`:
+- Maps Request DTOs → Commands (used by controller)
+- Maps IncidentView → IncidentResponse (used by controller)
+- Plain Java — no MapStruct yet.
+
+**GlobalExceptionHandler.java** in `adapter/inbound/rest/`:
+- @RestControllerAdvice
+- Handles: DomainException → 422 Unprocessable Entity (with ProblemDetail body)
+- Handles: IncidentNotFoundException → 404 Not Found
+- Handles: InvalidStatusTransitionException → 409 Conflict
+- Handles: MethodArgumentNotValidException → 400 Bad Request
+- All responses use ProblemDetail (RFC 9457 — Spring 6 built-in)
+
+**REST Adapter Tests** — `IncidentRestControllerTest.java`:
+- @WebMvcTest(IncidentRestController.class) — slice test, no DB, no Kafka
+- Mock all use case ports with @MockBean
+- Test:
+  - postOpenIncident_validBody_returns201WithLocationHeader
+  - postOpenIncident_missingSeverity_returns400
+  - getIncidentById_exists_returns200WithBody
+  - getIncidentById_notFound_returns404WithProblemDetail
+  - postStartTriage_invalidStatusTransition_returns409WithProblemDetail
+  - postResolveIncident_valid_returns204
+```
+
+**Exit Criteria:**
+- `mvn test -pl services/incident-lifecycle -Dtest=IncidentRestControllerTest` — all green
+- ProblemDetail body has `type`, `title`, `status`, `detail` fields in all error responses
+- OutboxRelayService: verify in a simple unit test that on KafkaTemplate send failure, the row is NOT marked published
+
+---
+
+## PROMPT 10 — ArchUnit Enforcement & Integration Test
+
+```
+You are a senior Java engineer writing the architecture enforcement tests and the full integration test
+for the Incident Lifecycle Service.
+
+--- PART A: ArchUnit Tests ---
+
+**IncidentLifecycleArchitectureTest.java** in `src/test/java/com/iirp/incidentlifecycle/architecture/`:
+
+Test 1 — Domain isolation:
+```
+noClasses()
+    .that().resideInAPackage("..domain..")
+    .should().dependOnClassesThat()
+    .resideInAnyPackage(
+        "org.springframework..",
+        "jakarta.persistence..",
+        "org.apache.kafka..",
+        "software.amazon.."
+    )
+    .as("Domain layer must have zero framework dependencies")
+```
+
+Test 2 — Application layer:
+```
+noClasses()
+    .that().resideInAPackage("..application..")
+    .should().dependOnClassesThat()
+    .resideInAnyPackage(
+        "..adapter..",
+        "org.springframework.web..",
+        "org.springframework.data..",
+        "org.springframework.kafka.."
+    )
+    .as("Application layer must not depend on adapters or web/data frameworks")
+```
+
+Test 3 — Adapter layer direction:
+```
+noClasses()
+    .that().resideInAPackage("..adapter..")
+    .should().dependOnClassesThat()
+    .resideInAPackage("..config..")
+    .as("Adapters must not depend on config classes")
+```
+
+Test 4 — No circular dependencies:
+```
+slices().matching("com.iirp.incidentlifecycle.(*)..").should().beFreeOfCycles()
+```
+
+Test 5 — Domain exceptions:
+```
+classes()
+    .that().haveSimpleNameEndingWith("Exception")
+    .and().resideInAPackage("..domain..")
+    .should().beAssignableTo(DomainException.class)
+    .as("All domain exceptions must extend DomainException")
+```
+
+Test 6 — Ports are interfaces:
+```
+classes()
+    .that().resideInAPackage("..domain.port..")
+    .should().beInterfaces()
+    .as("All port definitions must be interfaces")
+```
+
+Test 7 — No nulls from domain methods (convention check):
+This cannot be enforced structurally by ArchUnit without bytecode analysis.
+Skip for now — enforce by code review and the tests we've already written.
+
+--- PART B: Full Integration Test ---
+
+**IncidentLifecycleIntegrationTest.java** in `src/test/java/com/iirp/incidentlifecycle/integration/`:
+
+Setup:
+- @SpringBootTest(webEnvironment = RANDOM_PORT)
+- @Testcontainers
+- PostgreSQLContainer (with pgvector image: pgvector/pgvector:pg16)
+- KafkaContainer (confluentinc/cp-kafka:7.7.0)
+- @DynamicPropertySource to wire both containers into Spring context
+- TestRestTemplate for HTTP calls
+
+The test — one complete scenario, multiple assertions:
+
+```
+@Test
+void fullIncidentLifecycle_fromOpenToResolved() {
+    // Step 1: Open incident via REST
+    POST /api/v1/incidents with 3 alert IDs, severity P2, 2 affected services
+    Assert: 201 Created, Location header contains new incident ID
+
+    // Step 2: Verify incident is in database
+    GET /api/v1/incidents/{id}
+    Assert: status = OPEN, severity = P2, 2 affected services
+
+    // Step 3: Start triage
+    POST /api/v1/incidents/{id}/triage/start
+    Assert: 204 No Content
+    GET /api/v1/incidents/{id}
+    Assert: status = TRIAGING
+
+    // Step 4: Complete triage
+    POST /api/v1/incidents/{id}/triage/complete with TriageReport body
+    (confidence=0.85, 2 recommended actions, 1 citation, no warning flags)
+    Assert: 204 No Content
+    GET /api/v1/incidents/{id}
+    Assert: status = MITIGATING, hasTriageReport = true
+
+    // Step 5: Resolve
+    POST /api/v1/incidents/{id}/resolve with resolvedBy = "engineer@company.com"
+    Assert: 204 No Content
+    GET /api/v1/incidents/{id}
+    Assert: status = RESOLVED, resolvedAt is present
+
+    // Step 6: Verify event store has all events in order
+    (use JdbcClient to query incident_events directly)
+    Assert: 5 rows, in order: IncidentOpened, TriageStarted, TriageCompleted, IncidentResolved
+
+    // Step 7: Verify outbox has rows (relay hasn't run in test — we're verifying write side)
+    (use JdbcClient to query outbox directly)
+    Assert: at least 4 rows, all with published = FALSE (relay not running in test)
+}
+```
+
+Add a second scenario:
+```
+@Test
+void invalidStateTransition_returnsConflict() {
+    // Open an incident
+    // Try to resolve it immediately (skipping triage)
+    POST /api/v1/incidents/{id}/resolve
+    Assert: 409 Conflict
+    Assert: ProblemDetail body has status=409 and detail mentions the invalid transition
+    // Verify incident is still OPEN in database
+}
+```
+
+Run ArchUnit tests and fix any violations before declaring this prompt complete.
+```
+
+**Exit Criteria:**
+- `mvn test -pl services/incident-lifecycle` — ALL tests green (unit + use case + slice + integration + ArchUnit)
+- Zero ArchUnit violations
+- Integration test verifies both the event store and the outbox table directly via JDBC
+- `mvn checkstyle:check -pl services/incident-lifecycle` — zero violations
